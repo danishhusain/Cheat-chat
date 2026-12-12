@@ -32,6 +32,9 @@ const DEFAULT_PREFERENCES = {
     whisperModel: 'tiny.en',
     openaiModel: 'gpt-4.1-mini',
     openaiTranscriptionModel: 'gpt-4o-mini-transcribe',
+    groqModel: 'openai/gpt-oss-120b',
+    groqVisionModel: 'qwen/qwen3.8-27b',
+    groqTranscriptionModel: 'whisper-large-v3-turbo',
 };
 
 const DEFAULT_KEYBINDS = null; // null means use system defaults

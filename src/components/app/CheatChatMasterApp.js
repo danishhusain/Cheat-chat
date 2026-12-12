@@ -341,6 +341,98 @@ export class CheatChatMasterApp extends LitElement {
             white-space: nowrap;
         }
 
+        /* ── Listening indicator ── */
+
+        .listen-indicator {
+            --listen-color: var(--success, #22c55e);
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            max-width: 320px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: color-mix(in srgb, var(--listen-color) 12%, transparent);
+            font-size: var(--font-size-sm, 13px);
+            color: var(--text-primary);
+            white-space: nowrap;
+        }
+
+        .listen-indicator.speech {
+            --listen-color: var(--accent, #3b82f6);
+        }
+
+        .listen-indicator.busy {
+            --listen-color: var(--warning, #d4a017);
+        }
+
+        .listen-indicator.error {
+            --listen-color: var(--danger, #ef4444);
+        }
+
+        .listen-dot {
+            flex: none;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--listen-color);
+            animation: listen-pulse 1.6s ease-in-out infinite;
+        }
+
+        .listen-indicator.error .listen-dot {
+            animation: none;
+        }
+
+        @keyframes listen-pulse {
+            0%,
+            100% {
+                opacity: 1;
+            }
+            50% {
+                opacity: 0.35;
+            }
+        }
+
+        .listen-meter {
+            flex: none;
+            display: inline-flex;
+            align-items: flex-end;
+            gap: 2px;
+            height: 12px;
+        }
+
+        .listen-bar {
+            width: 3px;
+            border-radius: 1px;
+            background: var(--text-secondary, #999);
+            opacity: 0.35;
+        }
+
+        .listen-bar:nth-child(1) {
+            height: 4px;
+        }
+        .listen-bar:nth-child(2) {
+            height: 6px;
+        }
+        .listen-bar:nth-child(3) {
+            height: 8px;
+        }
+        .listen-bar:nth-child(4) {
+            height: 10px;
+        }
+        .listen-bar:nth-child(5) {
+            height: 12px;
+        }
+
+        .listen-bar.on {
+            background: var(--listen-color);
+            opacity: 1;
+        }
+
+        .listen-label {
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
         .live-bar-text.clickable {
             cursor: pointer;
             transition: color var(--transition);
@@ -399,6 +491,8 @@ export class CheatChatMasterApp extends LitElement {
         selectedProfile: { type: String },
         selectedLanguage: { type: String },
         responses: { type: Array },
+        // What was heard for each response ('' when the response did not come from speech), same indexes as responses
+        responseHeard: { type: Array },
         currentResponseIndex: { type: Number },
         selectedScreenshotInterval: { type: String },
         selectedImageQuality: { type: String },
@@ -411,6 +505,7 @@ export class CheatChatMasterApp extends LitElement {
         _updateAvailable: { state: true },
         _whisperDownloading: { state: true },
         _localAiDownloadProgress: { state: true },
+        _audioLevel: { state: true },
     };
 
     constructor() {
@@ -426,6 +521,7 @@ export class CheatChatMasterApp extends LitElement {
         this.selectedImageQuality = 'medium';
         this.layoutMode = 'normal';
         this.responses = [];
+        this._resetSessionAudioState();
         this.currentResponseIndex = -1;
         this._viewInstances = new Map();
         this._isClickThrough = false;
@@ -494,6 +590,7 @@ export class CheatChatMasterApp extends LitElement {
             ipcRenderer.on('new-response', (_, response) => this.addNewResponse(response));
             ipcRenderer.on('update-response', (_, response) => this.updateCurrentResponse(response));
             ipcRenderer.on('update-status', (_, status) => this.setStatus(status));
+            ipcRenderer.on('transcription', (_, payload) => this.handleTranscription(payload));
             ipcRenderer.on('click-through-toggled', (_, isEnabled) => {
                 this._isClickThrough = isEnabled;
             });
@@ -515,6 +612,7 @@ export class CheatChatMasterApp extends LitElement {
             ipcRenderer.removeAllListeners('new-response');
             ipcRenderer.removeAllListeners('update-response');
             ipcRenderer.removeAllListeners('update-status');
+            ipcRenderer.removeAllListeners('transcription');
             ipcRenderer.removeAllListeners('click-through-toggled');
             ipcRenderer.removeAllListeners('reconnect-failed');
             ipcRenderer.removeAllListeners('whisper-downloading');
@@ -556,11 +654,40 @@ export class CheatChatMasterApp extends LitElement {
         if (text.includes('Ready') || text.includes('Listening') || text.includes('Error')) {
             this._currentResponseIsComplete = true;
         }
+        // A failed answer must not leave its question attached to the next response
+        if (/error/i.test(text)) {
+            this._pendingHeard = '';
+        }
+    }
+
+    /** @param {{ text?: string, answered?: boolean }} payload transcription of one spoken segment */
+    handleTranscription(payload) {
+        const text = typeof payload?.text === 'string' ? payload.text.trim() : '';
+        this._pendingHeard = payload?.answered ? text : '';
+    }
+
+    /** @param {'system' | 'mic'} source @param {number} level RMS of the latest 0.1 s chunk, 0..1 */
+    setAudioLevel(source, level) {
+        const now = Date.now();
+        this._audioLevels[source] = { level, at: now };
+        this._lastAudioAt = now;
+        // With both sources active show the louder one, ignoring a source that has gone quiet for half a second
+        this._audioLevel = Math.max(...Object.values(this._audioLevels).map(entry => (now - entry.at < 500 ? entry.level : 0)));
+    }
+
+    _resetSessionAudioState() {
+        this.responseHeard = [];
+        this._pendingHeard = '';
+        this._audioLevel = 0;
+        this._audioLevels = {};
+        this._lastAudioAt = 0;
     }
 
     addNewResponse(response) {
         const wasOnLatest = this.currentResponseIndex === this.responses.length - 1;
         this.responses = [...this.responses, response];
+        this.responseHeard = [...this.responseHeard, this._pendingHeard];
+        this._pendingHeard = '';
         if (wasOnLatest || this.currentResponseIndex === -1) {
             this.currentResponseIndex = this.responses.length - 1;
         }
@@ -651,12 +778,16 @@ export class CheatChatMasterApp extends LitElement {
                 }
                 return;
             }
-        } else if (providerMode === 'openai') {
-            const success = await cheatChatMaster.initializeOpenAi(this.selectedProfile);
+        } else if (providerMode === 'openai' || providerMode === 'groq') {
+            const success =
+                providerMode === 'groq'
+                    ? await cheatChatMaster.initializeGroq(this.selectedProfile)
+                    : await cheatChatMaster.initializeOpenAi(this.selectedProfile);
             if (!success) {
                 const mainView = this.shadowRoot.querySelector('main-view');
                 if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
+                    // statusText holds the provider error sent by the main process, e.g. "Groq error: Model not available: ..."
+                    mainView.triggerApiKeyError(this.statusText);
                 }
                 return;
             }
@@ -682,6 +813,7 @@ export class CheatChatMasterApp extends LitElement {
             await cheatChatMaster.initializeGemini(this.selectedProfile, this.selectedLanguage);
         }
 
+        this._resetSessionAudioState();
         cheatChatMaster.startCapture(this.selectedScreenshotInterval, this.selectedImageQuality);
         this.responses = [];
         this.currentResponseIndex = -1;
@@ -831,6 +963,7 @@ export class CheatChatMasterApp extends LitElement {
                 return html`
                     <assistant-view
                         .responses=${this.responses}
+                        .responseHeard=${this.responseHeard}
                         .currentResponseIndex=${this.currentResponseIndex}
                         .selectedProfile=${this.selectedProfile}
                         .onSendText=${msg => this.handleSendText(msg)}
@@ -993,11 +1126,54 @@ export class CheatChatMasterApp extends LitElement {
                 </div>
                 <div class="live-bar-center">${profileLabels[this.selectedProfile] || 'Session'}</div>
                 <div class="live-bar-right">
-                    ${this.statusText ? html`<span class="live-bar-text">${this.statusText}</span>` : ''}
+                    ${this.renderListenIndicator()}
                     <span class="live-bar-text">${this.getElapsedTime()}</span>
                     ${this._isClickThrough ? html`<span class="live-bar-text">[click through]</span>` : ''} ${this.renderWindowControls()}
                 </div>
             </div>
+        `;
+    }
+
+    // Coloured dot + live sound meter + status, so it is obvious whether audio is arriving and what the AI is doing
+    renderListenIndicator() {
+        const status = this.statusText || '';
+        // macOS system audio is captured outside the renderer, so no meter data exists there
+        const hasMeter = !navigator.platform.toUpperCase().includes('MAC');
+        const sessionAge = this.startTime ? Date.now() - this.startTime : 0;
+        const noAudio = hasMeter && sessionAge > 4000 && Date.now() - this._lastAudioAt > 3000;
+
+        let state = 'listening';
+        let label = status || 'Listening...';
+        if (/error/i.test(status)) {
+            state = 'error';
+        } else if (noAudio) {
+            state = 'error';
+            label = 'No audio input';
+        } else if (/speech detected/i.test(status)) {
+            state = 'speech';
+            label = 'Hearing speech...';
+        } else if (/transcrib|generating|analyzing/i.test(status)) {
+            state = 'busy';
+        }
+
+        // RMS of ordinary speech is roughly 0.02-0.2; the square root spreads quiet sounds across the bars.
+        // A level older than half a second is stale (audio stopped arriving), so show it as silence.
+        const level = Date.now() - this._lastAudioAt < 500 ? this._audioLevel || 0 : 0;
+        const scaled = Math.min(1, Math.sqrt(level / 0.2));
+        const bars = [0.15, 0.3, 0.5, 0.7, 0.9];
+
+        return html`
+            <span class="listen-indicator ${state}" title=${status}>
+                <span class="listen-dot"></span>
+                ${
+                    hasMeter
+                        ? html`<span class="listen-meter" aria-hidden="true">
+                              ${bars.map(threshold => html`<span class="listen-bar ${scaled >= threshold ? 'on' : ''}"></span>`)}
+                          </span>`
+                        : ''
+                }
+                <span class="listen-label">${label}</span>
+            </span>
         `;
     }
 

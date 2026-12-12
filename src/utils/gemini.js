@@ -20,8 +20,17 @@ function getOpenAi() {
     return _openai;
 }
 
-// Provider mode: 'byok', 'cloud', 'local', or 'openai'
+// Provider mode: 'byok', 'cloud', 'local', 'openai', or 'groq'
 let currentProviderMode = 'byok';
+
+// OpenAI and Groq share one OpenAI-compatible implementation in ./openai
+function isOpenAiCompatibleMode() {
+    return currentProviderMode === 'openai' || currentProviderMode === 'groq';
+}
+
+function isNonEmptyString(value) {
+    return typeof value === 'string' && value.trim().length > 0;
+}
 
 // Conversation tracking variables
 let currentSessionId = null;
@@ -492,7 +501,7 @@ async function startMacOSAudioCapture(geminiSessionRef) {
                 sendCloudAudio(monoChunk);
             } else if (currentProviderMode === 'local') {
                 getLocalAi().processLocalAudio(monoChunk);
-            } else if (currentProviderMode === 'openai') {
+            } else if (isOpenAiCompatibleMode()) {
                 getOpenAi().processOpenAiAudio(monoChunk);
             } else {
                 const base64Data = monoChunk.toString('base64');
@@ -674,6 +683,21 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         return success;
     });
 
+    ipcMain.handle('initialize-groq', async (event, model, visionModel, transcriptionModel, profile, customPrompt) => {
+        if (!isNonEmptyString(model) || !isNonEmptyString(visionModel) || !isNonEmptyString(transcriptionModel)) {
+            return false;
+        }
+        currentProviderMode = 'groq';
+        const success = await getOpenAi().initializeOpenAiSession(model.trim(), transcriptionModel.trim(), profile, customPrompt, {
+            providerId: 'groq',
+            visionModel: visionModel.trim(),
+        });
+        if (!success) {
+            currentProviderMode = 'byok';
+        }
+        return success;
+    });
+
     ipcMain.handle('cancel-local-initialization', async () => {
         const cancelled = await getLocalAi().cancelLocalInitialization();
         if (cancelled) {
@@ -703,7 +727,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return { success: false, error: error.message };
             }
         }
-        if (currentProviderMode === 'openai') {
+        if (isOpenAiCompatibleMode()) {
             try {
                 getOpenAi().processOpenAiAudio(Buffer.from(data, 'base64'));
                 return { success: true };
@@ -747,7 +771,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return { success: false, error: error.message };
             }
         }
-        if (currentProviderMode === 'openai') {
+        if (isOpenAiCompatibleMode()) {
             try {
                 getOpenAi().processOpenAiAudio(Buffer.from(data, 'base64'));
                 return { success: true };
@@ -798,7 +822,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return result;
             }
 
-            if (currentProviderMode === 'openai') {
+            if (isOpenAiCompatibleMode()) {
                 return await getOpenAi().sendOpenAiImage(data, prompt);
             }
 
@@ -835,7 +859,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             }
         }
 
-        if (currentProviderMode === 'openai') {
+        if (isOpenAiCompatibleMode()) {
             return await getOpenAi().sendOpenAiText(text.trim());
         }
 
@@ -896,7 +920,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return { success: true };
             }
 
-            if (currentProviderMode === 'openai') {
+            if (isOpenAiCompatibleMode()) {
                 getOpenAi().closeOpenAiSession();
                 currentProviderMode = 'byok';
                 closeTransportLog();

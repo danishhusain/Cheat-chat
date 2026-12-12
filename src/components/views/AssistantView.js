@@ -15,6 +15,26 @@ export class AssistantView extends LitElement {
 
         /* ── Response area ── */
 
+        .heard-line {
+            flex: none;
+            padding: var(--space-sm) var(--space-md) 0;
+            background: var(--bg-app);
+            font-size: var(--font-size-sm, 13px);
+            font-style: italic;
+            color: var(--text-secondary);
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+            user-select: text;
+        }
+
+        .heard-label {
+            font-style: normal;
+            font-weight: 600;
+            color: var(--text-primary);
+        }
+
         .response-container {
             flex: 1;
             overflow-y: auto;
@@ -302,6 +322,7 @@ export class AssistantView extends LitElement {
 
     static properties = {
         responses: { type: Array },
+        responseHeard: { type: Array },
         currentResponseIndex: { type: Number },
         selectedProfile: { type: String },
         onSendText: { type: Function },
@@ -312,6 +333,7 @@ export class AssistantView extends LitElement {
     constructor() {
         super();
         this.responses = [];
+        this.responseHeard = [];
         this.currentResponseIndex = -1;
         this.selectedProfile = 'interview';
         this.onSendText = () => {};
@@ -666,8 +688,10 @@ export class AssistantView extends LitElement {
 
     render() {
         const hasMultipleResponses = this.responses.length > 1;
+        const heard = this.currentResponseIndex >= 0 ? this.responseHeard?.[this.currentResponseIndex] : '';
 
         return html`
+            ${heard ? html`<div class="heard-line" title=${heard}><span class="heard-label">Heard:</span> “${heard}”</div>` : ''}
             <div class="response-container" id="responseContainer"></div>
 
             ${hasMultipleResponses ? html`

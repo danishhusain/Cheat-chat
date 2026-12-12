@@ -2,11 +2,17 @@ const { getSystemPrompt } = require('./prompts');
 const { sendToRenderer, initializeNewSession, saveConversationTurn } = require('./gemini');
 const { getCredentials } = require('../storage');
 
-const OPENAI_BASE_URL = 'https://api.openai.com/v1';
+// OpenAI-compatible providers. They share the same transcription and chat completion endpoints.
+const PROVIDERS = {
+    openai: { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', credentialKey: 'openaiKey' },
+    groq: { label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', credentialKey: 'groqKey' },
+};
 const SAMPLE_RATE = 24000;
 
+let provider = PROVIDERS.openai;
 let apiKey = null;
 let chatModel = null;
+let visionModel = null;
 let transcriptionModel = null;
 let conversationHistory = [];
 let currentSystemPrompt = null;
@@ -44,7 +50,7 @@ function processVad(pcm16Buffer) {
         if (!isSpeaking && speechFrameCount >= vadConfig.speechFramesRequired) {
             isSpeaking = true;
             speechBuffers = [];
-            console.log('[OpenAI] Speech started (RMS:', rms.toFixed(4), ')');
+            console.log(`[${provider.label}] Speech started (RMS:`, rms.toFixed(4), ')');
             sendToRenderer('update-status', 'Listening... (speech detected)');
         }
     } else {
@@ -55,7 +61,7 @@ function processVad(pcm16Buffer) {
             isSpeaking = false;
             const audioData = Buffer.concat(speechBuffers);
             speechBuffers = [];
-            console.log('[OpenAI] Speech ended, accumulated', audioData.length, 'bytes');
+            console.log(`[${provider.label}] Speech ended, accumulated`, audioData.length, 'bytes');
             sendToRenderer('update-status', 'Transcribing...');
             handleSpeechEnd(audioData);
             return;
@@ -103,19 +109,19 @@ async function transcribeAudio(pcm16Buffer) {
     formData.append('model', transcriptionModel);
     formData.append('response_format', 'json');
 
-    const response = await fetch(`${OPENAI_BASE_URL}/audio/transcriptions`, {
+    const response = await fetch(`${provider.baseUrl}/audio/transcriptions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}` },
         body: formData,
     });
 
     if (!response.ok) {
-        throw new Error(`OpenAI transcription failed (HTTP ${response.status}): ${await readErrorMessage(response)}`);
+        throw new Error(`${provider.label} transcription failed (HTTP ${response.status}): ${await readErrorMessage(response)}`);
     }
 
     const result = await response.json();
     const text = result.text?.trim() || '';
-    console.log('[OpenAI] Transcription:', text);
+    console.log(`[${provider.label}] Transcription:`, text);
     return text;
 }
 
@@ -124,32 +130,41 @@ async function handleSpeechEnd(audioData) {
 
     // Skip clips shorter than ~0.5s
     if (audioData.length < SAMPLE_RATE) {
-        console.log('[OpenAI] Audio too short, skipping');
+        console.log(`[${provider.label}] Audio too short, skipping`);
         sendToRenderer('update-status', 'Listening...');
         return;
     }
 
     try {
         const transcription = await transcribeAudio(audioData);
+        const answered = Boolean(transcription && transcription.length >= 2);
+        // Lets the session window show what was heard above the answer
+        sendToRenderer('transcription', { text: transcription, answered });
 
-        if (!transcription || transcription.length < 2) {
-            console.log('[OpenAI] Empty transcription, skipping');
-            sendToRenderer('update-status', 'Listening...');
+        if (!answered) {
+            console.log(`[${provider.label}] Empty transcription, skipping`);
+            sendToRenderer('update-status', 'Listening... (no clear speech)');
             return;
         }
 
         sendToRenderer('update-status', 'Generating response...');
         await sendToChat(transcription);
     } catch (error) {
-        console.error('[OpenAI] Error:', error);
-        sendToRenderer('update-status', 'OpenAI error: ' + error.message);
+        console.error(`[${provider.label}] Error:`, error);
+        sendToRenderer('update-status', `${provider.label} error: ` + error.message);
     }
+}
+
+// Some hosted models (e.g. Qwen) stream their reasoning inline as <think>...</think>; never show it.
+function stripThinking(text) {
+    return text.replace(/<think>[\s\S]*?(<\/think>\s*|$)/g, '');
 }
 
 async function readStreamingResponse(response, onText) {
     const decoder = new TextDecoder();
     let pendingText = '';
     let fullText = '';
+    let visibleText = '';
 
     for await (const chunk of response.body) {
         pendingText += decoder.decode(chunk, { stream: true });
@@ -167,22 +182,26 @@ async function readStreamingResponse(response, onText) {
             if (!token) continue;
 
             fullText += token;
-            onText(fullText);
+            const nextVisibleText = stripThinking(fullText);
+            if (nextVisibleText.trim() && nextVisibleText !== visibleText) {
+                visibleText = nextVisibleText;
+                onText(visibleText);
+            }
         }
     }
 
-    return fullText;
+    return visibleText;
 }
 
-async function requestChat(messages, onText) {
-    const response = await fetch(`${OPENAI_BASE_URL}/chat/completions`, {
+async function requestChat(messages, onText, model = chatModel) {
+    const response = await fetch(`${provider.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
-            model: chatModel,
+            model,
             messages,
             stream: true,
             max_completion_tokens: 2048,
@@ -190,7 +209,7 @@ async function requestChat(messages, onText) {
     });
 
     if (!response.ok || !response.body) {
-        throw new Error(`OpenAI returned HTTP ${response.status}: ${await readErrorMessage(response)}`);
+        throw new Error(`${provider.label} returned HTTP ${response.status}: ${await readErrorMessage(response)}`);
     }
 
     return readStreamingResponse(response, onText);
@@ -203,12 +222,16 @@ function pushHistory(message) {
     }
 }
 
-async function streamReply(messages, userText) {
+async function streamReply(messages, userText, model = chatModel) {
     let isFirst = true;
-    const fullText = await requestChat(messages, text => {
-        sendToRenderer(isFirst ? 'new-response' : 'update-response', text);
-        isFirst = false;
-    });
+    const fullText = await requestChat(
+        messages,
+        text => {
+            sendToRenderer(isFirst ? 'new-response' : 'update-response', text);
+            isFirst = false;
+        },
+        model
+    );
 
     if (fullText.trim()) {
         pushHistory({ role: 'assistant', content: fullText.trim() });
@@ -225,27 +248,55 @@ async function sendToChat(text) {
     return streamReply(messages, text);
 }
 
-async function initializeOpenAiSession(model, sttModel, profile, customPrompt) {
-    console.log('[OpenAI] Initializing session:', { model, sttModel, profile });
+// Verify the key and that every model we will call is available, before starting capture
+async function verifyModels(models) {
+    const response = await fetch(`${provider.baseUrl}/models`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}: ${await readErrorMessage(response)}`);
+    }
+
+    const result = await response.json();
+    const availableIds = new Set((result.data || []).map(entry => entry.id));
+    const missing = models.filter(id => !availableIds.has(id));
+    if (missing.length > 0) {
+        throw new Error(`Model not available: ${missing.join(', ')}`);
+    }
+}
+
+/**
+ * @param {string} model chat model for spoken questions and typed messages
+ * @param {string} sttModel speech-to-text model
+ * @param {string} profile
+ * @param {string} customPrompt
+ * @param {{ providerId?: 'openai' | 'groq', visionModel?: string }} [options]
+ *        visionModel answers screenshots; defaults to the chat model
+ */
+async function initializeOpenAiSession(model, sttModel, profile, customPrompt, options = {}) {
+    const providerId = options.providerId || 'openai';
+    if (!Object.hasOwn(PROVIDERS, providerId)) {
+        console.error('Unknown OpenAI-compatible provider:', providerId);
+        return false;
+    }
+
+    closeOpenAiSession();
+    provider = PROVIDERS[providerId];
+    const imageModel = options.visionModel || model;
+
+    console.log(`[${provider.label}] Initializing session:`, { model, imageModel, sttModel, profile });
     sendToRenderer('session-initializing', true);
 
     try {
-        closeOpenAiSession();
-
-        apiKey = (getCredentials().openaiKey || '').trim();
+        apiKey = (getCredentials()[provider.credentialKey] || '').trim();
         if (!apiKey) {
-            throw new Error('No OpenAI API key configured');
+            throw new Error(`No ${provider.label} API key configured`);
         }
 
-        // Verify the key and model before starting capture
-        const response = await fetch(`${OPENAI_BASE_URL}/models/${encodeURIComponent(model)}`, {
-            headers: { Authorization: `Bearer ${apiKey}` },
-        });
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}: ${await readErrorMessage(response)}`);
-        }
+        await verifyModels([...new Set([model, imageModel])]);
 
         chatModel = model;
+        visionModel = imageModel;
         transcriptionModel = sttModel;
         currentSystemPrompt = getSystemPrompt(profile, customPrompt, false);
         conversationHistory = [];
@@ -257,13 +308,14 @@ async function initializeOpenAiSession(model, sttModel, profile, customPrompt) {
         initializeNewSession(profile, customPrompt);
         isOpenAiActive = true;
         sendToRenderer('session-initializing', false);
-        sendToRenderer('update-status', 'OpenAI ready - Listening...');
+        sendToRenderer('update-status', `${provider.label} ready - Listening...`);
         return true;
     } catch (error) {
-        console.error('[OpenAI] Initialization error:', error);
+        const label = provider.label;
+        console.error(`[${label}] Initialization error:`, error);
         closeOpenAiSession();
         sendToRenderer('session-initializing', false);
-        sendToRenderer('update-status', 'OpenAI error: ' + error.message);
+        sendToRenderer('update-status', `${label} error: ` + error.message);
         return false;
     }
 }
@@ -277,6 +329,7 @@ function closeOpenAiSession() {
     isOpenAiActive = false;
     apiKey = null;
     chatModel = null;
+    visionModel = null;
     transcriptionModel = null;
     isSpeaking = false;
     speechBuffers = [];
@@ -288,7 +341,7 @@ function closeOpenAiSession() {
 
 async function sendOpenAiText(text) {
     if (!isOpenAiActive) {
-        return { success: false, error: 'No active OpenAI session' };
+        return { success: false, error: `No active ${provider.label} session` };
     }
 
     try {
@@ -296,15 +349,15 @@ async function sendOpenAiText(text) {
         await sendToChat(text);
         return { success: true };
     } catch (error) {
-        console.error('[OpenAI] Text error:', error);
-        sendToRenderer('update-status', 'OpenAI error: ' + error.message);
+        console.error(`[${provider.label}] Text error:`, error);
+        sendToRenderer('update-status', `${provider.label} error: ` + error.message);
         return { success: false, error: error.message };
     }
 }
 
 async function sendOpenAiImage(base64Data, prompt) {
     if (!isOpenAiActive) {
-        return { success: false, error: 'No active OpenAI session' };
+        return { success: false, error: `No active ${provider.label} session` };
     }
 
     const userMessage = {
@@ -320,11 +373,11 @@ async function sendOpenAiImage(base64Data, prompt) {
         const messages = [{ role: 'system', content: currentSystemPrompt }, ...conversationHistory, userMessage];
         // Only the text prompt is kept in history to avoid resending screenshots
         pushHistory({ role: 'user', content: prompt });
-        const fullText = await streamReply(messages, prompt);
-        return { success: true, text: fullText, model: chatModel };
+        const fullText = await streamReply(messages, prompt, visionModel);
+        return { success: true, text: fullText, model: visionModel };
     } catch (error) {
-        console.error('[OpenAI] Image error:', error);
-        sendToRenderer('update-status', 'OpenAI image error: ' + error.message);
+        console.error(`[${provider.label}] Image error:`, error);
+        sendToRenderer('update-status', `${provider.label} image error: ` + error.message);
         return { success: false, error: error.message };
     }
 }

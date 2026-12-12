@@ -169,7 +169,21 @@ async function initializeOpenAi(profile = 'interview') {
     const customPrompt = prefs.customPrompt || '';
 
     const success = await ipcRenderer.invoke('initialize-openai', model, transcriptionModel, profile, customPrompt);
-    cheatChatMaster.setStatus(success ? 'OpenAI Live' : 'error');
+    // On failure keep the detailed status the main process already sent, so the start screen can show it
+    if (success) cheatChatMaster.setStatus('OpenAI Live');
+    return success;
+}
+
+async function initializeGroq(profile = 'interview') {
+    const prefs = await storage.getPreferences();
+    const model = prefs.groqModel || 'openai/gpt-oss-120b';
+    const visionModel = prefs.groqVisionModel || 'qwen/qwen3.8-27b';
+    const transcriptionModel = prefs.groqTranscriptionModel || 'whisper-large-v3-turbo';
+    const customPrompt = prefs.customPrompt || '';
+
+    const success = await ipcRenderer.invoke('initialize-groq', model, visionModel, transcriptionModel, profile, customPrompt);
+    // On failure keep the detailed status the main process already sent, so the start screen can show it
+    if (success) cheatChatMaster.setStatus('Groq Live');
     return success;
 }
 
@@ -368,9 +382,20 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
         console.log('Manual mode enabled - screenshots will be captured on demand only');
     } catch (err) {
         console.error('Error starting capture:', err);
-        cheatChatMaster.addNewResponse(`Error: Could not start screen capture (${err.message}). Check Screen Recording permission and restart the app.`);
+        cheatChatMaster.addNewResponse(
+            `Error: Could not start screen capture (${err.message}). Check Screen Recording permission and restart the app.`
+        );
         cheatChatMaster.setStatus('error');
     }
+}
+
+// Feeds the audio meter in the session header. macOS system audio is captured in the main process, so it never reaches here.
+function reportAudioLevel(source, samples) {
+    let sumSquares = 0;
+    for (let i = 0; i < samples.length; i++) {
+        sumSquares += samples[i] * samples[i];
+    }
+    cheatChatMasterApp.setAudioLevel(source, Math.sqrt(sumSquares / samples.length));
 }
 
 function setupLinuxMicProcessing(micStream) {
@@ -389,6 +414,7 @@ function setupLinuxMicProcessing(micStream) {
         // Process audio in chunks
         while (audioBuffer.length >= samplesPerChunk) {
             const chunk = audioBuffer.splice(0, samplesPerChunk);
+            reportAudioLevel('mic', chunk);
             const pcmData16 = convertFloat32ToInt16(chunk);
             const base64Data = arrayBufferToBase64(pcmData16.buffer);
 
@@ -422,6 +448,7 @@ function setupLinuxSystemAudioProcessing() {
         // Process audio in chunks
         while (audioBuffer.length >= samplesPerChunk) {
             const chunk = audioBuffer.splice(0, samplesPerChunk);
+            reportAudioLevel('system', chunk);
             const pcmData16 = convertFloat32ToInt16(chunk);
             const base64Data = arrayBufferToBase64(pcmData16.buffer);
 
@@ -452,6 +479,7 @@ function setupWindowsLoopbackProcessing() {
         // Process audio in chunks
         while (audioBuffer.length >= samplesPerChunk) {
             const chunk = audioBuffer.splice(0, samplesPerChunk);
+            reportAudioLevel('system', chunk);
             const pcmData16 = convertFloat32ToInt16(chunk);
             const base64Data = arrayBufferToBase64(pcmData16.buffer);
 
@@ -1108,6 +1136,7 @@ const cheatChatMaster = {
     initializeCloud,
     initializeLocal,
     initializeOpenAi,
+    initializeGroq,
     cancelLocalInitialization,
     startCapture,
     stopCapture,

@@ -406,6 +406,13 @@ export class MainView extends LitElement {
             color: var(--text-muted);
         }
 
+        .start-error {
+            margin-top: 8px;
+            font-size: var(--font-size-xs);
+            color: var(--danger, #ef4444);
+            overflow-wrap: anywhere;
+        }
+
         .download-cancel {
             flex: none;
             padding: 0;
@@ -702,9 +709,14 @@ export class MainView extends LitElement {
         _openaiKey: { state: true },
         _openaiModel: { state: true },
         _openaiTranscriptionModel: { state: true },
+        _groqKey: { state: true },
+        _groqModel: { state: true },
+        _groqVisionModel: { state: true },
+        _groqTranscriptionModel: { state: true },
         _geminiLiveModel: { state: true },
         _tokenError: { state: true },
         _keyError: { state: true },
+        _startError: { state: true },
         // Local AI state
         _localLlmModel: { state: true },
         _useCustomLocalLlmModel: { state: true },
@@ -729,9 +741,14 @@ export class MainView extends LitElement {
         this._openaiKey = '';
         this._openaiModel = 'gpt-4.1-mini';
         this._openaiTranscriptionModel = 'gpt-4o-mini-transcribe';
+        this._groqKey = '';
+        this._groqModel = 'openai/gpt-oss-120b';
+        this._groqVisionModel = 'qwen/qwen3.8-27b';
+        this._groqTranscriptionModel = 'whisper-large-v3-turbo';
         this._geminiLiveModel = 'gemini-3.1-flash-live-preview';
         this._tokenError = false;
         this._keyError = false;
+        this._startError = '';
         this._showLocalHelp = false;
         this._localLlmModel = 'unsloth/Qwen3.5-4B-GGUF:Q4_K_M';
         this._useCustomLocalLlmModel = false;
@@ -767,6 +784,10 @@ export class MainView extends LitElement {
             this._openaiKey = creds.openaiKey || '';
             this._openaiModel = prefs.openaiModel || 'gpt-4.1-mini';
             this._openaiTranscriptionModel = prefs.openaiTranscriptionModel || 'gpt-4o-mini-transcribe';
+            this._groqKey = creds.groqKey || '';
+            this._groqModel = prefs.groqModel || 'openai/gpt-oss-120b';
+            this._groqVisionModel = prefs.groqVisionModel || 'qwen/qwen3.8-27b';
+            this._groqTranscriptionModel = prefs.groqTranscriptionModel || 'whisper-large-v3-turbo';
             this._geminiLiveModel = config.geminiLiveModel || 'gemini-3.1-flash-live-preview';
 
             // Load local AI settings
@@ -915,6 +936,7 @@ export class MainView extends LitElement {
         this._mode = mode;
         this._tokenError = false;
         this._keyError = false;
+        this._startError = '';
         await cheatChatMaster.storage.updatePreference('providerMode', mode);
         this.requestUpdate();
     }
@@ -964,6 +986,22 @@ export class MainView extends LitElement {
         this.requestUpdate();
     }
 
+    async _saveGroqKey(val) {
+        this._groqKey = val;
+        this._keyError = false;
+        try {
+            const creds = await cheatChatMaster.storage.getCredentials().catch(() => ({}));
+            await cheatChatMaster.storage.setCredentials({ ...creds, groqKey: val });
+        } catch (e) {}
+        this.requestUpdate();
+    }
+
+    async _saveGroqPreference(field, key, val) {
+        this[field] = val;
+        await cheatChatMaster.storage.updatePreference(key, val);
+        this.requestUpdate();
+    }
+
     async _saveLocalLlmModel(val) {
         this._localLlmModel = val;
         await cheatChatMaster.storage.updatePreference('localLlmModel', val);
@@ -1007,6 +1045,7 @@ export class MainView extends LitElement {
 
     _handleStart() {
         if (this.isInitializing || this.downloadProgress.active) return;
+        this._startError = '';
 
         if (this._mode === 'byok') {
             if (!this._geminiKey.trim()) {
@@ -1020,6 +1059,12 @@ export class MainView extends LitElement {
                 this.requestUpdate();
                 return;
             }
+        } else if (this._mode === 'groq') {
+            if (!this._groqKey.trim()) {
+                this._keyError = true;
+                this.requestUpdate();
+                return;
+            }
         } else if (this._mode === 'local') {
             if (!this._localLlmModel.trim()) {
                 return;
@@ -1029,8 +1074,11 @@ export class MainView extends LitElement {
         this.onStart();
     }
 
-    triggerApiKeyError() {
-        this._keyError = this._mode !== 'local';
+    /** @param {string} [message] the provider's error; shown under Start, and only flags the key field if it is a key problem */
+    triggerApiKeyError(message = '') {
+        this._startError = message;
+        const isKeyProblem = !message || /\b401\b|api key/i.test(message);
+        this._keyError = this._mode !== 'local' && isKeyProblem;
         this.requestUpdate();
         setTimeout(() => {
             this._tokenError = false;
@@ -1111,6 +1159,7 @@ export class MainView extends LitElement {
                     ${isDownloading ? '' : html`<span class="shortcut-hint">${isMac ? cmdIcon : ctrlIcon}${enterIcon}</span>`}
                 </span>
             </button>
+            ${this._startError ? html`<div class="start-error">${this._startError}</div>` : ''}
             ${
                 isDownloading
                     ? html`
@@ -1185,6 +1234,7 @@ export class MainView extends LitElement {
             <!-- Cloud promo intentionally removed from the active UI. -->
 
             <div class="mode-links">
+                <button class="mode-link" @click=${() => this._saveMode('groq')}>Use Groq (free)</button>
                 <button class="mode-link" @click=${() => this._saveMode('openai')}>Use OpenAI</button>
                 ${LOCAL_AI_ENABLED ? html`<button class="mode-link" @click=${() => this._saveMode('local')}>Use local AI</button>` : ''}
             </div>
@@ -1240,6 +1290,75 @@ export class MainView extends LitElement {
 
             <div class="mode-links">
                 <button class="mode-link" @click=${() => this._saveMode('byok')}>Use Gemini</button>
+                <button class="mode-link" @click=${() => this._saveMode('groq')}>Use Groq (free)</button>
+                ${LOCAL_AI_ENABLED ? html`<button class="mode-link" @click=${() => this._saveMode('local')}>Use local AI</button>` : ''}
+            </div>
+        `;
+    }
+
+    // ── Groq mode ──
+
+    _renderGroqMode() {
+        return html`
+            <details class="config-section" open>
+                <summary class="config-summary">
+                    <span class="config-summary-text">
+                        <span class="config-summary-title">Groq</span>
+                        <span class="config-summary-description">Free API key and models</span>
+                    </span>
+                    ${this._renderConfigChevron()}
+                </summary>
+                <div class="config-content">
+                    <div class="form-group">
+                        <label class="form-label">Groq API Key</label>
+                        <input
+                            type="password"
+                            placeholder="Required (starts with gsk_)"
+                            .value=${this._groqKey}
+                            @input=${e => this._saveGroqKey(e.target.value)}
+                            class=${this._keyError ? 'error' : ''}
+                        />
+                        <div class="form-hint">
+                            <span class="link" @click=${() => this.onExternalLink('https://console.groq.com/keys')}>Get free Groq key</span>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label">Response Model</label>
+                        <input
+                            type="text"
+                            .value=${this._groqModel}
+                            @input=${e => this._saveGroqPreference('_groqModel', 'groqModel', e.target.value)}
+                        />
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label">Screenshot Model</label>
+                        <input
+                            type="text"
+                            .value=${this._groqVisionModel}
+                            @input=${e => this._saveGroqPreference('_groqVisionModel', 'groqVisionModel', e.target.value)}
+                        />
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label">Transcription Model</label>
+                        <input
+                            type="text"
+                            .value=${this._groqTranscriptionModel}
+                            @input=${e => this._saveGroqPreference('_groqTranscriptionModel', 'groqTranscriptionModel', e.target.value)}
+                        />
+                    </div>
+
+                    <div class="config-note">The screenshot model must support image input. Free-tier rate limits apply.</div>
+                </div>
+            </details>
+
+            ${this._renderStartButton()} ${this._renderDivider()}
+
+            <div class="mode-links">
+                <button class="mode-link" @click=${() => this._saveMode('byok')}>Use Gemini</button>
+                <button class="mode-link" @click=${() => this._saveMode('openai')}>Use OpenAI</button>
                 ${LOCAL_AI_ENABLED ? html`<button class="mode-link" @click=${() => this._saveMode('local')}>Use local AI</button>` : ''}
             </div>
         `;
@@ -1314,6 +1433,7 @@ export class MainView extends LitElement {
 
             <div class="mode-links">
                 <button class="mode-link" @click=${() => this._saveMode('byok')}>Use own API keys</button>
+                <button class="mode-link" @click=${() => this._saveMode('groq')}>Use Groq (free)</button>
                 <button class="mode-link" @click=${() => this._saveMode('openai')}>Use OpenAI</button>
             </div>
         `;
@@ -1343,7 +1463,8 @@ export class MainView extends LitElement {
                               </div>
                           `
                         : html` <div class="page-title">
-                              Cheat Chat Master <span class="mode-suffix">${this._mode === 'openai' ? 'OpenAI' : 'Gemini'}</span>
+                              Cheat Chat Master
+                              <span class="mode-suffix">${this._mode === 'openai' ? 'OpenAI' : this._mode === 'groq' ? 'Groq' : 'Gemini'}</span>
                           </div>`
                 }
                 <div class="page-subtitle">
@@ -1352,13 +1473,15 @@ export class MainView extends LitElement {
                             ? 'Bring your own API keys'
                             : this._mode === 'openai'
                               ? 'Use your OpenAI API key'
-                              : 'Run models locally on your machine'
+                              : this._mode === 'groq'
+                                ? 'Use your free Groq API key'
+                                : 'Run models locally on your machine'
                     }
                 </div>
 
                 <!-- Cloud mode render branch intentionally disabled. -->
                 ${this._mode === 'byok' ? this._renderByokMode() : ''} ${this._mode === 'openai' ? this._renderOpenAiMode() : ''}
-                ${this._mode === 'local' ? this._renderLocalMode() : ''}
+                ${this._mode === 'groq' ? this._renderGroqMode() : ''} ${this._mode === 'local' ? this._renderLocalMode() : ''}
             </div>
             ${this._mode === 'local' && this._showLocalHelp ? this._renderLocalHelp(closeIcon) : ''}
         `;
